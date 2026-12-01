@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Sky Hopper">
+<meta name="theme-color" content="#7cc6f2">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<title>Sky Hopper</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: #7cc6f2;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; overscroll-behavior: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; }
+  #overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+    color: #fff; text-align: center; padding: 24px;
+    background: rgba(20, 60, 110, .35);
+    text-shadow: 0 2px 6px rgba(0,0,0,.35);
+  }
+  #overlay.hidden { display: none; }
+  h1 { margin: 0; font-size: 46px; letter-spacing: 1px; }
+  p { margin: 0; font-size: 17px; line-height: 1.45; max-width: 320px; }
+  .big { font-size: 28px; font-weight: 700; }
+  button {
+    font: inherit; font-size: 22px; font-weight: 700;
+    padding: 14px 38px; border: 0; border-radius: 999px;
+    background: #ffcf3f; color: #5a3b00; box-shadow: 0 5px 0 #c99400;
+  }
+  button:active { transform: translateY(3px); box-shadow: 0 2px 0 #c99400; }
+  .small { font-size: 14px; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay">
+  <h1>Sky Hopper</h1>
+  <p id="msg">Hüpf von Wolke zu Wolke, so hoch du kannst!</p>
+  <p class="big" id="scoreLine"></p>
+  <button id="start">Start</button>
+  <p class="small">Steuerung: iPhone neigen<br>oder links/rechts tippen &amp; halten<br>(Desktop: Pfeiltasten)</p>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const overlay = document.getElementById('overlay');
+  const msg = document.getElementById('msg');
+  const scoreLine = document.getElementById('scoreLine');
+  const startBtn = document.getElementById('start');
+
+  // Logical world: fixed width, height follows screen aspect ratio
+  const W = 400;
+  let H = 700, scale = 1, dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const cw = window.innerWidth, ch = window.innerHeight;
+    canvas.width = Math.round(cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+    scale = cw / W;
+    H = ch / scale;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---- Tuning ----
+  const GRAVITY = 1500;      // units/s^2
+  const JUMP = 720;          // units/s
+  const SPRING = 1250;
+  const MAX_VX = 330;
+  const PW = 70, PH = 16;    // platform size
+
+  let best = 0;
+  try { best = +localStorage.getItem('skyhopper-best') || 0; } catch (e) {}
+
+  let state = 'menu';
+  let player, platforms, particles, camY, score, maxHeight, lastPlatY, clouds, stars;
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+
+  function difficulty() { return Math.min(maxHeight / 12000, 1); }
+
+  function makePlatform(y) {
+    const d = difficulty();
+    const r = Math.random();
+    let type = 'normal';
+    if (r < 0.08 + d * 0.27) type = 'moving';
+    const p = { x: rand(0, W - PW), y, type, vx: 0, broken: false, fall: 0, spring: false, springT: 0 };
+    if (type === 'moving') p.vx = (Math.random() < .5 ? -1 : 1) * rand(50, 90 + d * 80);
+    if (type !== 'fragile' && Math.random() < 0.07) p.spring = true;
+    return p;
+  }
+
+  function reset() {
+    player = { x: W / 2 - 20, y: H - 120, w: 40, h: 40, vx: 0, vy: -JUMP, face: 1, squash: 0 };
+    platforms = [];
+    particles = [];
+    camY = 0; score = 0; maxHeight = 0;
+    // starting platform under player
+    platforms.push({ x: W / 2 - PW / 2, y: H - 60, type: 'normal', vx: 0, broken: false, fall: 0, spring: false, springT: 0 });
+    lastPlatY = H - 60;
+    fillPlatforms();
+    clouds = Array.from({ length: 8 }, () => ({ x: rand(-50, W), y: rand(-H, H), s: rand(.6, 1.4), p: rand(.2, .5) }));
+    stars = Array.from({ length: 60 }, () => ({ x: rand(0, W), y: rand(0, 2000), r: rand(.6, 1.8) }));
+  }
+
+  function fillPlatforms() {
+    const top = camY - 100;
+    while (lastPlatY > top) {
+      const d = difficulty();
+      const gap = rand(55 + d * 50, 95 + d * 75); // always reachable (max jump ~170)
+      const g2 = Math.min(gap, 160);
+      lastPlatY -= g2;
+      platforms.push(makePlatform(lastPlatY));
+      // fragile platforms are extra decoys between the solid ones, so the path stays reachable
+      if (g2 > 70 && Math.random() < 0.15 + d * 0.35) {
+        const f = makePlatform(lastPlatY + g2 / 2);
+        f.type = 'fragile'; f.vx = 0; f.spring = false;
+        platforms.push(f);
+      }
+    }
+  }
+
+  // ---- Input ----
+  let tilt = 0, hasTilt = false;
+  const keys = { left: false, right: false };
+  let touchDir = 0;
+  const touches = new Map();
+
+  function onOrient(e) {
+    if (e.gamma == null) return;
+    hasTilt = true;
+    let g = e.gamma;
+    const o = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    if (o === 90) g = e.beta; else if (o === -90 || o === 270) g = -e.beta;
+    tilt = Math.max(-1, Math.min(1, g / 25));
+  }
+
+  async function enableTilt() {
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' &&
+          typeof DeviceOrientationEvent.requestPermission === 'function') {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res === 'granted') window.addEventListener('deviceorientation', onOrient);
+      } else {
+        window.addEventListener('deviceorientation', onOrient);
+      }
+    } catch (e) { /* touch fallback */ }
+  }
+
+  function updateTouchDir() {
+    let d = 0;
+    for (const x of touches.values()) d += x < window.innerWidth / 2 ? -1 : 1;
+    touchDir = Math.sign(d);
+  }
+  canvas.addEventListener('touchstart', e => {
+    e.preventDefault();
+    for (const t of e.changedTouches) touches.set(t.identifier, t.clientX);
+    updateTouchDir();
+  }, { passive: false });
+  canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    for (const t of e.changedTouches) touches.set(t.identifier, t.clientX);
+    updateTouchDir();
+  }, { passive: false });
+  const endTouch = e => {
+    for (const t of e.changedTouches) touches.delete(t.identifier);
+    updateTouchDir();
+  };
+  canvas.addEventListener('touchend', endTouch);
+  canvas.addEventListener('touchcancel', endTouch);
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'a') keys.left = true;
+    if (e.key === 'ArrowRight' || e.key === 'd') keys.right = true;
+    if ((e.key === ' ' || e.key === 'Enter') && state !== 'play') start();
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === 'ArrowLeft' || e.key === 'a') keys.left = false;
+    if (e.key === 'ArrowRight' || e.key === 'd') keys.right = false;
+  });
+
+  startBtn.addEventListener('click', start);
+
+  function start() {
+    enableTilt();
+    reset();
+    state = 'play';
+    overlay.classList.add('hidden');
+  }
+
+  function gameOver() {
+    state = 'over';
+    const s = Math.floor(score);
+    const isBest = s > best;
+    if (isBest) { best = s; try { localStorage.setItem('skyhopper-best', best); } catch (e) {} }
+    msg.textContent = isBest ? 'Neuer Rekord! 🎉' : 'Abgestürzt!';
+    scoreLine.textContent = `${s} Punkte · Rekord ${best}`;
+    startBtn.textContent = 'Nochmal';
+    overlay.classList.remove('hidden');
+  }
+
+  function puff(x, y, color, n = 8) {
+    for (let i = 0; i < n; i++) {
+      particles.push({ x, y, vx: rand(-120, 120), vy: rand(-160, 20), life: rand(.3, .6), t: 0, color, r: rand(2, 4) });
+    }
+  }
+
+  // ---- Update ----
+  function update(dt) {
+    let input = 0;
+    if (keys.left) input -= 1;
+    if (keys.right) input += 1;
+    if (touchDir) input = touchDir;
+    if (!input && hasTilt) input = Math.abs(tilt) < .06 ? 0 : tilt;
+
+    const target = input * MAX_VX;
+    player.vx += (target - player.vx) * Math.min(1, dt * 10);
+    if (Math.abs(input) > .1) player.face = Math.sign(input);
+
+    const prevBottom = player.y + player.h;
+    player.vy += GRAVITY * dt;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+    player.squash = Math.max(0, player.squash - dt * 4);
+
+    // wrap around screen edges
+    if (player.x + player.w / 2 < 0) player.x += W;
+    if (player.x + player.w / 2 > W) player.x -= W;
+
+    // landing
+    if (player.vy > 0) {
+      const bottom = player.y + player.h;
+      for (const p of platforms) {
+        if (p.broken) continue;
+        if (prevBottom <= p.y + 2 && bottom >= p.y &&
+            player.x + player.w - 8 > p.x && player.x + 8 < p.x + PW) {
+          if (p.type === 'fragile') {
+            p.broken = true;
+            puff(p.x + PW / 2, p.y + PH / 2, '#b07a44', 12);
+            continue; // fall through
+          }
+          player.y = p.y - player.h;
+          if (p.spring && player.x + player.w / 2 > p.x + PW / 2 - 18 && player.x + player.w / 2 < p.x + PW / 2 + 18) {
+            player.vy = -SPRING; p.springT = .25;
+            puff(player.x + player.w / 2, p.y, '#fff', 10);
+          } else {
+            player.vy = -JUMP;
+            puff(player.x + player.w / 2, p.y, '#ffffff', 5);
+          }
+          player.squash = 1;
+          break;
+        }
+      }
+    }
+
+    // platforms
+    for (const p of platforms) {
+      if (p.type === 'moving' && !p.broken) {
+        p.x += p.vx * dt;
+        if (p.x < 0) { p.x = 0; p.vx *= -1; }
+        if (p.x > W - PW) { p.x = W - PW; p.vx *= -1; }
+      }
+      if (p.broken) { p.fall += 900 * dt; p.y += p.fall * dt; }
+      if (p.springT > 0) p.springT -= dt;
+    }
+
+    // camera follows upward only
+    const targetCam = player.y - H * 0.4;
+    if (targetCam < camY) camY = targetCam;
+    const height = (H - 120) - player.y;
+    if (height > maxHeight) maxHeight = height;
+    score = maxHeight / 10;
+
+    platforms = platforms.filter(p => p.y < camY + H + 60);
+    fillPlatforms();
+
+    for (const q of particles) { q.t += dt; q.vy += 600 * dt; q.x += q.vx * dt; q.y += q.vy * dt; }
+    particles = particles.filter(q => q.t < q.life);
+
+    if (player.y > camY + H + 40) gameOver();
+  }
+
+  // ---- Draw ----
+  function skyColor() {
+    const t = Math.min(maxHeight / 30000, 1);
+    const lerp = (a, b) => Math.round(a + (b - a) * t);
+    return [
+      `rgb(${lerp(124, 20)},${lerp(198, 24)},${lerp(242, 70)})`,
+      `rgb(${lerp(200, 60)},${lerp(236, 40)},${lerp(255, 110)})`
+    ];
+  }
+
+  function cloudShape(x, y, s) {
+    ctx.beginPath();
+    ctx.arc(x, y, 22 * s, 0, Math.PI * 2);
+    ctx.arc(x + 24 * s, y - 10 * s, 26 * s, 0, Math.PI * 2);
+    ctx.arc(x + 52 * s, y, 20 * s, 0, Math.PI * 2);
+    ctx.rect(x, y, 52 * s, 20 * s);
+    ctx.fill();
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawPlatform(p) {
+    const y = p.y - camY;
+    if (p.type === 'normal') { ctx.fillStyle = '#5fcf6a'; }
+    else if (p.type === 'moving') { ctx.fillStyle = '#4aa8ff'; }
+    else { ctx.fillStyle = '#c58e57'; }
+    roundRect(p.x, y, PW, PH, 8);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,.35)';
+    roundRect(p.x + 6, y + 3, PW - 12, 4, 2);
+    ctx.fill();
+    if (p.type === 'fragile') {
+      ctx.strokeStyle = 'rgba(80,40,10,.6)'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(p.x + PW * .35, y); ctx.lineTo(p.x + PW * .45, y + PH * .6); ctx.lineTo(p.x + PW * .4, y + PH);
+      ctx.moveTo(p.x + PW * .7, y); ctx.lineTo(p.x + PW * .62, y + PH);
+      ctx.stroke();
+    }
+    if (p.spring) {
+      const cx = p.x + PW / 2;
+      const ext = p.springT > 0 ? 16 : 8;
+      ctx.strokeStyle = '#888'; ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (let i = 0; i <= 4; i++) {
+        const yy = y - (ext * i) / 4;
+        ctx.lineTo(cx + (i % 2 ? 6 : -6), yy);
+      }
+      ctx.stroke();
+      ctx.fillStyle = '#ff5a5a';
+      roundRect(cx - 12, y - ext - 5, 24, 6, 3); ctx.fill();
+    }
+  }
+
+  function drawPlayer() {
+    const x = player.x, y = player.y - camY, w = player.w, h = player.h;
+    const sq = player.squash;
+    const sx = 1 + sq * 0.25, sy = 1 - sq * 0.25;
+    const cx = x + w / 2, by = y + h;
+
+    const drawAt = (ox) => {
+      ctx.save();
+      ctx.translate(cx + ox, by);
+      ctx.scale(sx * player.face, sy);
+      // body
+      ctx.fillStyle = '#ff9f2e';
+      ctx.beginPath(); ctx.ellipse(0, -h / 2, w / 2, h / 2, 0, 0, Math.PI * 2); ctx.fill();
+      // belly
+      ctx.fillStyle = '#ffe1a8';
+      ctx.beginPath(); ctx.ellipse(3, -h / 2 + 6, w / 3.2, h / 3.4, 0, 0, Math.PI * 2); ctx.fill();
+      // eye
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.ellipse(8, -h * .68, 7, 8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#222';
+      ctx.beginPath(); ctx.arc(10, -h * .66, 3.5, 0, Math.PI * 2); ctx.fill();
+      // beak
+      ctx.fillStyle = '#ffd23f';
+      ctx.beginPath(); ctx.moveTo(18, -h * .55); ctx.lineTo(28, -h * .5); ctx.lineTo(18, -h * .43); ctx.fill();
+      // tuft
+      ctx.strokeStyle = '#ff9f2e'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-2, -h + 2); ctx.quadraticCurveTo(-4, -h - 10, 4, -h - 9); ctx.stroke();
+      // wing
+      ctx.fillStyle = '#e8801a';
+      const flap = player.vy < 0 ? -6 : 4;
+      ctx.beginPath(); ctx.ellipse(-8, -h / 2 + 2, 9, 6, flap * 0.08, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    };
+    drawAt(0);
+    // draw wrap ghost
+    if (cx < w) drawAt(W);
+    if (cx > W - w) drawAt(-W);
+  }
+
+  function draw() {
+    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
+    const [top, bottom] = skyColor();
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, top); g.addColorStop(1, bottom);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // stars fade in high up
+    const starA = Math.max(0, Math.min(1, (maxHeight - 12000) / 15000));
+    if (starA > 0) {
+      ctx.fillStyle = `rgba(255,255,255,${starA})`;
+      for (const s of stars) {
+        const y = ((s.y - camY * 0.1) % 2000 + 2000) % 2000;
+        if (y < H) { ctx.beginPath(); ctx.arc(s.x, y, s.r, 0, Math.PI * 2); ctx.fill(); }
+      }
+    }
+
+    // background clouds (parallax)
+    ctx.fillStyle = 'rgba(255,255,255,.55)';
+    for (const c of clouds) {
+      const span = H + 200;
+      const y = ((c.y - camY * c.p) % span + span) % span - 100;
+      cloudShape(c.x, y, c.s);
+    }
+
+    if (state !== 'menu') {
+      for (const p of platforms) drawPlatform(p);
+      for (const q of particles) {
+        ctx.globalAlpha = 1 - q.t / q.life;
+        ctx.fillStyle = q.color;
+        ctx.beginPath(); ctx.arc(q.x, q.y - camY, q.r, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      drawPlayer();
+
+      // HUD
+      const safeTop = 14 + (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sat')) || 0) / scale;
+      ctx.fillStyle = 'rgba(0,0,0,.25)';
+      roundRect(10, safeTop, 90, 34, 17); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 20px -apple-system, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(Math.floor(score), 24, safeTop + 18);
+      ctx.font = '13px -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('Rekord ' + best, W - 14, safeTop + 18);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  document.documentElement.style.setProperty('--sat', 'env(safe-area-inset-top)');
+  // read safe-area once via a probe element
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:fixed;top:0;height:env(safe-area-inset-top);width:0;visibility:hidden';
+  document.body.appendChild(probe);
+  const updateSafe = () => document.documentElement.style.setProperty('--sat', probe.offsetHeight + '');
+  updateSafe(); window.addEventListener('resize', updateSafe);
+
+  reset();
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min((now - last) / 1000, 1 / 30);
+    last = now;
+    if (state === 'play') update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  }
+})();
+</script>
+</body>
+</html>

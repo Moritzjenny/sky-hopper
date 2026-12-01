@@ -1,0 +1,10 @@
+{
+  "name": "Sky Hopper",
+  "short_name": "Sky Hopper",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "portrait",
+  "background_color": "#7cc6f2",
+  "theme_color": "#7cc6f2",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }]
+}
